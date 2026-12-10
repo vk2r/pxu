@@ -51,6 +51,8 @@ enum Msg {
     Failed(String),
     Upd(UpdEvent),
     UpdDone(RunReport, Vec<String>),
+    /// Resultado del aviso de fin de corrida; llega después de `UpdDone`.
+    UpdNotes(Vec<String>),
     UpdFailed(String),
     HostStop(HostStop),
 }
@@ -76,6 +78,16 @@ fn spawn_check<'s>(sc: &'s std::thread::Scope<'s, '_>, host: &'s dyn Host, cance
     rx
 }
 
+/// Fin de una corrida: el informe llega a la TUI al instante (botones de salida) y el aviso (Apprise, con reintentos de varios
+/// minutos si la red falla) se envía después, ya sin el opt-in de escritura: el envío solo usa la cola y los `curl`/`apprise` permitidos en solo lectura.
+fn finish_run(tx: &mpsc::Sender<Msg>, optin: impl Sized, rep: RunReport, notify: impl FnOnce(&RunReport) -> Vec<String>) {
+    drop(optin);
+    if tx.send(Msg::UpdDone(rep.clone(), vec![])).is_err() {
+        return;
+    }
+    let _ = tx.send(Msg::UpdNotes(notify(&rep)));
+}
+
 /// Un hilo por corrida de update. El opt-in de escritura se da aquí (tras el Enter del modal) y se retira al acabar.
 fn spawn_update<'s>(sc: &'s std::thread::Scope<'s, '_>, host: &'s dyn Host, cancel: &'s AtomicBool, only: Vec<u32>) -> Receiver<Msg> {
     let (tx, rx) = mpsc::channel();
@@ -92,10 +104,7 @@ fn spawn_update<'s>(sc: &'s std::thread::Scope<'s, '_>, host: &'s dyn Host, canc
         let tx2 = tx.clone();
         let res = update::run(host, &inv, &cfg, &update::Opts { only }, cancel, &mut |e| drop(tx2.send(Msg::Upd(e))));
         let msg = match res {
-            Ok(rep) => {
-                let notes = update::notify_run(host, &ap, &rep);
-                Msg::UpdDone(rep, notes)
-            }
+            Ok(rep) => return finish_run(&tx, optin, rep, |r| update::notify_run(host, &ap, r)),
             Err(RunError::Locked) => Msg::UpdFailed("another pxu update is running (global lock held)".into()),
             Err(RunError::Io(e)) => Msg::UpdFailed(e),
         };
@@ -121,10 +130,7 @@ fn spawn_nvidia_ct_libs<'s>(sc: &'s std::thread::Scope<'s, '_>, host: &'s dyn Ho
         let tx2 = tx.clone();
         let res = update::run_nvidia(host, &inv, &cfg, update::nvidia::Mode::CtLibs(vmid), cancel, &mut |e| drop(tx2.send(Msg::Upd(e))));
         let msg = match res {
-            Ok(rep) => {
-                let notes = update::notify_run(host, &ap, &rep);
-                Msg::UpdDone(rep, notes)
-            }
+            Ok(rep) => return finish_run(&tx, optin, rep, |r| update::notify_run(host, &ap, r)),
             Err(RunError::Locked) => Msg::UpdFailed("another pxu update is running (global lock held)".into()),
             Err(RunError::Io(e)) => Msg::UpdFailed(e),
         };
@@ -152,10 +158,7 @@ fn spawn_host_update<'s>(sc: &'s std::thread::Scope<'s, '_>, host: &'s dyn Host,
         let mut ev = |e| drop(tx2.send(Msg::Upd(e)));
         let res = if repair { hu::repair_dpkg(host, &cfg, &mut ev) } else { hu::run(host, &inv, &cfg, &hu::HostOpts { confirmed }, cancel, &mut ev) };
         let msg = match res {
-            Ok(HostOutcome::Done(rep)) => {
-                let notes = hu::notify_run(host, &ap, &rep);
-                Msg::UpdDone(rep, notes)
-            }
+            Ok(HostOutcome::Done(rep)) => return finish_run(&tx, optin, rep, |r| hu::notify_run(host, &ap, r)),
             Ok(HostOutcome::Reconfirm(l)) => Msg::HostStop(HostStop::Reconfirm(l)),
             Ok(HostOutcome::DpkgDirty(d)) => Msg::HostStop(HostStop::Dirty(d)),
             Ok(HostOutcome::Repaired) => Msg::HostStop(HostStop::Repaired),
@@ -510,6 +513,7 @@ pub fn run(host: &dyn Host, force_read_only: bool) -> io::Result<()> {
                                 app.update_done(rep, notes);
                                 app.set_inventory(guests::load(host), None);
                             }
+                            Ok(Msg::UpdNotes(notes)) => app.update_notes(notes),
                             Ok(Msg::UpdFailed(m)) => app.update_failed(m),
                             Ok(Msg::HostStop(w)) => {
                                 app.set_inventory(guests::load(host), None);
@@ -639,11 +643,21 @@ pub fn run(host: &dyn Host, force_read_only: bool) -> io::Result<()> {
                 }
             }
         })();
+        // La terminal se restaura ANTES de que el scope espere a los hilos: un aviso con reintentos (hasta ~7,5 min) no debe dejar pxu congelado en modo raw.
+        // El hilo del aviso no se aborta: termina de enviar o deja el aviso en la cola (`notify::notify`), así que no se pierde sin rastro.
+        let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
+        ratatui::restore();
+        if let Some(m) = exit_wait_notice(&app) {
+            eprintln!("{m}");
+        }
         res
     });
-    let _ = crossterm::execute!(io::stdout(), DisableMouseCapture);
-    ratatui::restore();
     res
+}
+
+/// Mensaje al salir si un hilo sigue enviando el aviso de fin de corrida (el scope lo espera; la terminal ya está restaurada).
+pub(crate) fn exit_wait_notice(app: &App) -> Option<&'static str> {
+    (app.update.notifying || app.update.running).then_some("pxu: waiting for the end-of-run notification to finish (sent or queued); do not kill it, or the notice is lost…")
 }
 
 fn wall_us() -> u64 {

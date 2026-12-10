@@ -404,6 +404,8 @@ pub struct UpdateState {
     pub started: String,
     pub report: Option<RunReport>,
     pub notes: Vec<String>,
+    /// El informe ya está, pero el aviso de fin de corrida sigue enviándose.
+    pub notifying: bool,
     pub failed: Option<String>,
 }
 
@@ -1280,6 +1282,13 @@ impl App {
         self.update.confirm_cancel = false;
         self.update.current = None;
         self.update.report = Some(rep);
+        self.update.notifying = notes.is_empty();
+        self.update.notes = notes;
+    }
+
+    /// Llega el resultado del aviso de fin de corrida (después de `update_done`).
+    pub fn update_notes(&mut self, notes: Vec<String>) {
+        self.update.notifying = false;
         self.update.notes = notes;
     }
 

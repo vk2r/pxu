@@ -2437,7 +2437,7 @@ fn draw_update(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
             None => "cancel: [x] → stop after the current step".into(),
         }
     } else if let Some(r) = &u.report {
-        format!("{}{}", r.aborted.as_deref().map(|a| format!("run stopped: {a} · ")).unwrap_or_default(), u.notes.first().map_or("no notification sent".to_string(), |n| format!("notify: {n}")))
+        format!("{}{}", r.aborted.as_deref().map(|a| format!("run stopped: {a} · ")).unwrap_or_default(), if u.notifying { "notify: sending…".to_string() } else { u.notes.first().map_or("no notification sent".to_string(), |n| format!("notify: {n}")) })
     } else {
         u.failed.clone().unwrap_or_default()
     };

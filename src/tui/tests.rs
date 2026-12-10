@@ -388,6 +388,122 @@ fn update_run_finished_summary_and_ring_cap() {
     assert_eq!(a.view, View::List);
 }
 
+/// Regresión: el informe de fin de corrida debe llegar a la TUI sin esperar al aviso (Apprise puede tardar minutos en reintentar).
+#[test]
+fn update_done_reaches_the_tui_before_the_notification_finishes() {
+    use std::sync::mpsc;
+    let h = fixture("update-ok");
+    let cfg = Config::load(&h).unwrap();
+    h.set_update_enabled(true);
+    let rep = update::run(&h, &guests::load(&h), &cfg, &update::Opts { only: vec![] }, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    std::thread::scope(|sc| {
+        sc.spawn(move || {
+            // el aviso se queda bloqueado (red caída, reintentos) hasta que el test lo suelta
+            super::finish_run(&tx, (), rep, |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                vec!["run_summary: sent via apprise-api (curl)".into()]
+            });
+        });
+        started_rx.recv().unwrap();
+        // si una aserción falla, `drop` suelta igual al hilo del aviso (si no, el scope esperaría para siempre)
+        struct Release(Option<mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(t) = self.0.take() {
+                    let _ = t.send(());
+                }
+            }
+        }
+        let mut release = Release(Some(release_tx));
+        // el aviso sigue en curso y el informe ya está en la cola de mensajes
+        let mut a = rw_app("update-ok");
+        a.update.running = true;
+        a.view = View::Update;
+        match rx.try_recv() {
+            Ok(super::Msg::UpdDone(rep, notes)) => a.update_done(rep, notes),
+            _ => panic!("UpdDone must be sent before the notification returns"),
+        }
+        assert!(!a.update.running, "final state reached while the notice is still sending");
+        let (out, _) = render(&a, 120, 40, false);
+        assert!(out.contains("notify: sending"), "{out}");
+        assert!(!out.contains("cancel: [x]"), "{out}");
+        let _ = release.0.take().map(|t| t.send(()));
+        match rx.recv().unwrap() {
+            super::Msg::UpdNotes(n) => a.update_notes(n),
+            _ => panic!("UpdNotes follows UpdDone"),
+        }
+        let (out, _) = render(&a, 120, 40, false);
+        assert!(out.contains("notify: run_summary: sent via apprise-api"), "{out}");
+    });
+}
+
+/// Camino del host: `finish_run` con `hu::notify_run` (Warn / reboot requerido) manda `UpdDone` antes de que el aviso termine.
+#[test]
+fn host_update_done_reaches_the_tui_before_its_notification_finishes() {
+    use pxu::share::update::hostupdate::{self as hu, HostOpts, HostOutcome};
+    use std::sync::mpsc;
+    let h = ReadOnlyHost::new(World::host_gpu().host_out("dkms", "").build());
+    let _optin = pxu::share::host::HostUpdateOptIn::new(&h);
+    let cfg = Config::load(&h).unwrap();
+    let confirmed = pxu::share::proxmox::hostcheck::parse_upgradable(pxu::share::mock::scenario::HOST_UPGRADABLE);
+    let rep = match hu::run(&h, &guests::load(&h), &cfg, &HostOpts { confirmed }, &AtomicBool::new(false), &mut |_| {}).unwrap() {
+        HostOutcome::Done(r) => r,
+        o => panic!("expected Done, got {o:?}"),
+    };
+    let (tx, rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let ap = cfg.apprise.clone();
+    std::thread::scope(|sc| {
+        let hr = &h;
+        sc.spawn(move || {
+            super::finish_run(&tx, (), rep, |r| {
+                started_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                hu::notify_run(hr, &ap, r)
+            });
+        });
+        started_rx.recv().unwrap();
+        let mut a = rw_app("update-ok");
+        a.update.running = true;
+        a.view = View::Update;
+        match rx.try_recv() {
+            Ok(super::Msg::UpdDone(rep, notes)) => a.update_done(rep, notes),
+            _ => panic!("UpdDone must precede the host notification"),
+        }
+        assert!(!a.update.running && a.update.notifying);
+        let (out, _) = render(&a, 120, 40, false);
+        assert!(!out.contains("cancel: [x]"), "{out}");
+        go_tx.send(()).unwrap();
+        match rx.recv().unwrap() {
+            super::Msg::UpdNotes(n) => a.update_notes(n),
+            _ => panic!("UpdNotes follows UpdDone"),
+        }
+        assert!(!a.update.notifying);
+    });
+}
+
+/// Salir con el aviso en curso: el main avisa (terminal ya restaurada) y un `update_done` nuevo no arrastra `notifying` de la corrida anterior.
+#[test]
+fn quitting_while_notifying_shows_a_wait_notice_and_a_new_run_resets_notifying() {
+    let mut a = rw_app("update-ok");
+    assert!(super::exit_wait_notice(&a).is_none());
+    a.update.notifying = true;
+    assert!(super::exit_wait_notice(&a).unwrap().contains("notification"));
+    a.update.notifying = false;
+    a.update.running = true;
+    assert!(super::exit_wait_notice(&a).is_some());
+    // nueva corrida mientras el aviso anterior seguía: el estado se rehace completo
+    a.update.running = false;
+    a.update.notifying = true;
+    a.update = super::app::UpdateState { running: true, ..Default::default() };
+    assert!(!a.update.notifying && super::exit_wait_notice(&a).is_some());
+}
+
 #[test]
 fn update_key_is_refused_in_read_only_and_without_positive_check() {
     let mut a = app("update-ok"); // read_only = true
